@@ -107,12 +107,14 @@ def _models():
                                            "gemini-2.5-flash-lite", "gemini-2.5-flash"]
 
 
-def _body(prompt, system, json_mode, video_url, fast):
+def _body(prompt, system, json_mode, video_url, fast, max_tokens=None):
     part = {"fileData": {"fileUri": video_url}}
     if fast:
-        part["videoMetadata"] = {"fps": 0.2}
+        part["videoMetadata"] = {"fps": 0.5}
     parts = ([part] if video_url else []) + [{"text": prompt}]
     cfg = {"temperature": 0.2}
+    if max_tokens:
+        cfg["maxOutputTokens"] = max_tokens
     if json_mode:
         cfg["responseMimeType"] = "application/json"
     if video_url:
@@ -132,13 +134,13 @@ def _key():
     return key
 
 
-def llm(prompt, system=None, json_mode=False, video_url=None):
+def llm(prompt, system=None, json_mode=False, video_url=None, max_tokens=None):
     key, last = _key(), ""
     for model in _models():
         for fast in (True, False):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             r = requests.post(url, headers={"x-goog-api-key": key},
-                              json=_body(prompt, system, json_mode, video_url, fast), timeout=120)
+                              json=_body(prompt, system, json_mode, video_url, fast, max_tokens), timeout=300)
             if r.status_code == 200:
                 try:
                     parts = r.json()["candidates"][0]["content"]["parts"]
@@ -187,6 +189,35 @@ def llm_stream(prompt, system=None, video_url=None):
 def sources_text(limit=60000):
     parts = [f"### {n}\n{t}" for n, t in st.session_state.sources.items()]
     return "\n\n".join(parts)[:limit]
+
+
+# ---------------------------------------------------------------- study notes
+DEPTHS = {"Brief": 2000, "Detailed": 8000, "Comprehensive": 16000}
+
+
+def notes_prompt(depth):
+    if depth == "Brief":
+        return "Give a short overview and the 5 most important points (about 250 words)."
+    level = ("detailed study notes" if depth == "Detailed"
+             else "very thorough, exam-ready study notes that miss nothing")
+    return f"""Write {level} in Markdown with these sections:
+## Overview
+What the video is about, who is speaking, and the main message, in one solid paragraph.
+## Detailed breakdown
+Go through the video in order. For each topic use a ### heading, then explain it fully: the claims made, the reasoning, specific facts, numbers, names, examples, and any steps or demonstrations. Never compress several topics into one line.
+## Key concepts and terms
+Define each important term exactly as the video explains it.
+## Takeaways
+The main conclusions the viewer should remember.
+## Review questions
+Five questions with short answers to test understanding.
+Rules: use only what is in the video; add no outside facts; keep every specific detail (numbers, names, examples); the length must grow with the length and density of the video; no filler."""
+
+
+def show_notes(text):
+    st.markdown("---")
+    st.markdown(text)
+    st.download_button("Download notes (.md)", text, "notes.md", "text/markdown")
 
 
 # ---------------------------------------------------------------- sources
@@ -438,8 +469,9 @@ elif page == "Chat with Sources":
 elif page == "YouTube Summary":
     title("YouTube Summary", "Paste a link and get the key points.")
     url = st.text_input("YouTube link", placeholder="https://www.youtube.com/watch?v=...")
+    depth = st.radio("Detail level", list(DEPTHS), index=1, horizontal=True)
     manual = st.text_area("If the transcript cannot be fetched, paste it here (optional)", height=100)
-    streamed = False
+    shown = False
     if st.button("Summarize", type="primary"):
         text = manual.strip()
         vid = video_id(url)
@@ -453,25 +485,22 @@ elif page == "YouTube Summary":
                         text = ThreadPoolExecutor(1).submit(get_transcript, vid).result(timeout=4)
                     except Exception:
                         text = ""
-                with st.spinner("Summarizing..."):
+                with st.spinner("Writing your notes..."):
                     if text:
-                        summary = llm(f"SOURCE TRANSCRIPT:\n{text[:60000]}\n\nGive a short summary and 5 key points. "
-                                      "Use only the transcript.", system=GROUNDED)
+                        summary = llm(f"SOURCE TRANSCRIPT:\n{text[:200000]}\n\n" + notes_prompt(depth),
+                                      system=GROUNDED, max_tokens=DEPTHS[depth])
                     else:
-                        summary = llm("Give a short summary and 5 key points of this video. "
-                                      "Use only what is said or shown in the video.", system=GROUNDED,
+                        summary = llm(notes_prompt(depth), system=GROUNDED, max_tokens=DEPTHS[depth],
                                       video_url=f"https://www.youtube.com/watch?v={vid}")
-                st.markdown("---")
-                st.markdown(summary)
-                streamed = True
                 st.session_state.yt_summary = summary
                 st.session_state.sources[f"YouTube {vid or 'notes'}"] = text or summary
-                log("▶️", "YouTube summary", url[:40] or "pasted transcript", "youtube")
+                log("▶️", "YouTube notes", url[:40] or "pasted transcript", "youtube")
+                show_notes(summary)
+                shown = True
             except Exception as e:
                 st.error(f"Could not summarize this video: {e}. Make sure it is public, or paste the transcript above.")
-    if st.session_state.yt_summary and not streamed:
-        st.markdown("---")
-        st.markdown(st.session_state.yt_summary)
+    if st.session_state.yt_summary and not shown:
+        show_notes(st.session_state.yt_summary)
 
 elif page == "Audio Overview":
     title("Audio Overview", "Listen to a spoken summary of your sources.")
@@ -484,7 +513,7 @@ elif page == "Audio Overview":
                 from gtts import gTTS
                 text = "\n\n".join(st.session_state.sources[p] for p in picks)[:50000]
                 with st.spinner("Writing the script and recording..."):
-                    script = llm(f"SOURCES:\n{text}\n\nWrite a spoken overview of about 250 words. "
+                    script = llm(f"SOURCES:\n{text}\n\nWrite a spoken overview of about 600 words that covers every major topic with its key details. "
                                  "Plain sentences, no headings or symbols. Use only the sources.",
                                  system=GROUNDED)
                     buf = io.BytesIO()
