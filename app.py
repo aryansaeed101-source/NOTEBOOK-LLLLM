@@ -3,6 +3,8 @@ import os
 import re
 import csv
 import json
+from bisect import bisect_right
+from dataclasses import dataclass, field
 
 import requests
 import streamlit as st
@@ -66,7 +68,7 @@ def init():
     st.session_state.setdefault("activity", [])  # (icon, title, detail)
     st.session_state.setdefault("counts", {"chat": 0, "youtube": 0, "audio": 0, "edit": 0})
     st.session_state.setdefault("yt_summary", "")
-    st.session_state.setdefault("edited", None)
+    st.session_state.setdefault("editors", {})   # pdf name -> {"versions": [bytes], "messages": [dict]}
 
 
 init()
@@ -244,92 +246,321 @@ def uploader(key):
     ingest(files)
 
 
-# ---------------------------------------------------------------- exact PDF editing
-FAMILIES = {"helv": ["helv", "hebo", "heit", "hebi"],
-            "tiro": ["tiro", "tibo", "tiit", "tibi"],
-            "cour": ["cour", "cobo", "coit", "cobi"]}
+# ---------------------------------------------------------------- exact PDF editing engine
+# Strategy: only the characters that must change are removed (a redaction with no fill, so the
+# background, images and lines underneath stay untouched). The new text is written at the same
+# baseline, size and colour, in the original embedded font whenever it can draw every character,
+# otherwise in the closest standard font. Nothing else on the page is modified.
+IMG_NONE = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
+ART_NONE = getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0)
+BASE_FONTS = {"sans": ["helv", "hebo", "heit", "hebi"],
+              "serif": ["tiro", "tibo", "tiit", "tibi"],
+              "mono": ["cour", "cobo", "coit", "cobi"]}
 
 
-def pick_font(flags, name):
+@dataclass
+class Edit:
+    redact: "pymupdf.Rect"   # area whose old glyphs are removed
+    x: float                 # where the new text starts
+    y: float                 # baseline of the new text
+    text: str
+    span: dict               # style source: font, size, colour, flags
+    limit: float             # right-most x the new text may reach
+    keys: list               # the "find" strings this edit covers (for the report)
+
+
+@dataclass
+class EditResult:
+    counts: dict
+    pages: list = field(default_factory=list)
+    substituted: set = field(default_factory=set)
+    skipped: dict = field(default_factory=dict)
+
+
+def base_font_name(flags, name):
     n = name.lower()
-    bold = bool(flags & 16) or "bold" in n
+    bold = bool(flags & 16) or "bold" in n or "black" in n
     italic = bool(flags & 2) or "italic" in n or "oblique" in n
-    fam = "cour" if flags & 8 or "mono" in n or "courier" in n else \
-          "tiro" if flags & 4 or "times" in n or "serif" in n and "sans" not in n else "helv"
-    return FAMILIES[fam][int(bold) + 2 * int(italic)]
+    if flags & 8 or "mono" in n or "courier" in n:
+        family = "mono"
+    elif flags & 4 or "times" in n or ("serif" in n and "sans" not in n):
+        family = "serif"
+    else:
+        family = "sans"
+    return BASE_FONTS[family][int(bold) + 2 * int(italic)]
 
 
-def bg_color(page, rect, has_bg):
-    if not has_bg or rect.x0 < 3:
-        return (1, 1, 1)
-    try:
-        clip = pymupdf.Rect(rect.x0 - 2.5, rect.y0 + rect.height / 2 - 0.5,
-                            rect.x0 - 1.5, rect.y0 + rect.height / 2 + 0.5)
-        pix = page.get_pixmap(clip=clip, dpi=72)
-        r, g, b = pix.pixel(0, 0)[:3]
-        return (r / 255, g / 255, b / 255)
-    except Exception:
-        return (1, 1, 1)
+def span_text(span):
+    return "".join(c["c"] for c in span["chars"])
 
 
-def edit_pdf(data, pairs, match_case):
+def page_lines(page):
+    """Text lines of a page, each a list of spans that carry per-character data."""
+    lines = []
+    for block in page.get_text("rawdict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        for line in block["lines"]:
+            spans = [s for s in line["spans"] if s.get("chars")]
+            if spans:
+                lines.append(spans)
+    return lines
+
+
+def embedded_font(doc, page, font_name):
+    """The font program embedded in the PDF for this span, if it can be reused."""
+    def norm(n):
+        return re.sub(r"[^a-z0-9]", "", n.split("+")[-1].lower())
+
+    short = norm(font_name)
+    for f in page.get_fonts(full=True):
+        other = norm(f[3])
+        if other and (other == short or (len(short) >= 4 and (short in other or other in short))):
+            try:
+                _, ext, _, buf = doc.extract_font(f[0])
+                if buf and ext in ("ttf", "otf"):
+                    return pymupdf.Font(fontbuffer=buf)
+            except Exception:
+                return None
+    return None
+
+
+def can_draw(font, text):
+    return font is not None and all(font.has_glyph(ord(c)) for c in text if not c.isspace())
+
+
+def resolve_font(doc, page, span, text, cache):
+    """(font, kept_original). font is None if no available font can draw the text."""
+    name = span["font"]
+    if name not in cache:
+        cache[name] = embedded_font(doc, page, name)
+    if can_draw(cache[name], text):
+        return cache[name], True
+    fallback = pymupdf.Font(base_font_name(span["flags"], name))
+    # A standard font (Helvetica, Times, Courier) is the same font, so it is not a substitution.
+    standard = cache[name] is None and re.match(r"(helvetica|arial|times|courier)", name.lower()) is not None
+    return (fallback, standard) if can_draw(fallback, text) else (None, False)
+
+
+def plan_line(spans, pattern, lookup, ignore_case, page_right, counts):
+    """Edits for one text line: rewrite each span from its first match to its end."""
+    edits = []
+    for i, span in enumerate(spans):
+        chars, text = span["chars"], span_text(span)
+        first = pattern.search(text)
+        if not first:
+            continue
+        offsets, pos = [], 0
+        for c in chars:
+            offsets.append(pos)
+            pos += len(c["c"])
+        idx = max(0, bisect_right(offsets, first.start()) - 1)
+        keys = []
+
+        def swap(m):
+            old, new = lookup[m.group(0).lower() if ignore_case else m.group(0)]
+            keys.append(old)
+            return new
+
+        tail_new = pattern.sub(swap, text[offsets[idx]:])
+        for k in keys:
+            counts[k] += 1
+        ox, oy = chars[idx]["origin"]
+        _, y0, x1, y1 = span["bbox"]
+        pad = (y1 - y0) * 0.2
+        limit = spans[i + 1]["bbox"][0] if i + 1 < len(spans) else page_right
+        edits.append(Edit(pymupdf.Rect(ox + 0.3, y0 + pad, x1 - 0.3, y1 - pad),
+                          ox, oy, tail_new, span, limit, keys))
+    return edits
+
+
+def plan_fallback(page, old, new, match_case, page_right):
+    """Edits for text that is split across spans (found with the page search)."""
+    spans = [s for line in page_lines(page) for s in line]
+    edits = []
+    for rect in page.search_for(old):
+        if match_case:
+            around = pymupdf.Rect(rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1)
+            if old not in page.get_textbox(around):
+                continue
+        center = pymupdf.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
+        span = next((s for s in spans if pymupdf.Rect(s["bbox"]).contains(center)), None)
+        if span is None:
+            continue
+        pad = rect.height * 0.2
+        edits.append(Edit(pymupdf.Rect(rect.x0 + 0.3, rect.y0 + pad, rect.x1 - 0.3, rect.y1 - pad),
+                          rect.x0, span["chars"][0]["origin"][1], new, span, page_right, [old]))
+    return edits
+
+
+def apply_edits(doc, page, edits, result):
+    cache, writers, kept = {}, {}, []
+    for e in edits:
+        font, original = resolve_font(doc, page, e.span, e.text, cache) if e.text else (None, True)
+        if e.text and font is None:
+            for k in e.keys:
+                result.counts[k] -= 1
+                result.skipped[k] = result.skipped.get(k, 0) + 1
+            continue
+        if not original:
+            result.substituted.add(e.span["font"].split("+")[-1])
+        kept.append((e, font))
+    if not kept:
+        return
+    for e, _ in kept:
+        page.add_redact_annot(e.redact, fill=False)
+    page.apply_redactions(images=IMG_NONE, graphics=ART_NONE)
+    for e, font in kept:
+        if not e.text.strip():
+            continue
+        size = e.span["size"]
+        width = font.text_length(e.text, fontsize=size)
+        room = e.limit - e.x - 1
+        if width > room > 0:
+            size *= max(0.8, room / width)
+        color = tuple(pymupdf.sRGB_to_pdf(e.span["color"]))
+        writer = writers.setdefault(color, pymupdf.TextWriter(page.rect))
+        writer.append((e.x, e.y), e.text, font=font, fontsize=size)
+    for color, writer in writers.items():
+        writer.write_text(page, color=color)
+    result.pages.append(page.number)
+
+
+def edit_pdf(data, pairs, match_case=True):
+    """Apply [(find, replace), ...] to the PDF. Returns (new_pdf_bytes, EditResult)."""
+    pairs = [(o, n) for o, n in dict(pairs).items() if o]
+    counts = {o: 0 for o, _ in pairs}
+    result = EditResult(counts)
+    if not pairs:
+        return data, result
+    lookup = {(o if match_case else o.lower()): (o, n) for o, n in pairs}
+    pattern = re.compile("|".join(re.escape(o) for o in sorted(counts, key=len, reverse=True)),
+                         0 if match_case else re.I)
     doc = pymupdf.open(stream=data, filetype="pdf")
-    counts = {old: 0 for old, _ in pairs}
+    planned = {}
     for page in doc:
-        spans = [s for b in page.get_text("dict")["blocks"] if b.get("type") == 0
-                 for l in b["lines"] for s in l["spans"]]
-        has_bg = bool(page.get_images()) or bool(page.get_drawings())
-        inserts = []
-        for old, new in pairs:
-            for rect in page.search_for(old):
-                if match_case:
-                    around = pymupdf.Rect(rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1)
-                    if old not in page.get_textbox(around):
-                        continue
-                center = pymupdf.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
-                span = next((s for s in spans if pymupdf.Rect(s["bbox"]).contains(center)), None)
-                size = span["size"] if span else 11
-                color = pymupdf.sRGB_to_pdf(span["color"]) if span else (0, 0, 0)
-                font = pick_font(span["flags"], span["font"]) if span else "helv"
-                origin = span["origin"][1] if span else rect.y1 - 2
-                page.add_redact_annot(rect, fill=bg_color(page, rect, has_bg))
-                inserts.append((rect.x0, origin, new, font, size, color))
-                counts[old] += 1
-        if inserts:
-            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
-            for x, y, text, font, size, color in inserts:
-                page.insert_text(pymupdf.Point(x, y), text, fontname=font,
-                                 fontsize=size, color=color)
-    out = doc.tobytes(garbage=3, deflate=True)
-    return out, counts
+        right = page.rect.x1 - 18
+        for spans in page_lines(page):
+            planned.setdefault(page.number, []).extend(
+                plan_line(spans, pattern, lookup, not match_case, right, counts))
+    for old, new in [p for p in pairs if counts[p[0]] == 0]:
+        for page in doc:
+            found = plan_fallback(page, old, new, match_case, page.rect.x1 - 18)
+            counts[old] += len(found)
+            planned.setdefault(page.number, []).extend(found)
+    for number, edits in planned.items():
+        apply_edits(doc, doc[number], edits, result)
+    out = doc.tobytes(garbage=1, deflate=True) if result.pages else data
+    doc.close()
+    return out, result
 
 
-def parse_pairs(instr, csv_file):
+def parse_list(text, csv_file):
+    """Pairs from 'old -> new' lines and/or a two-column CSV."""
     pairs = []
-    for line in instr.splitlines():
-        m = re.match(r'^\s*["“\']?(.+?)["”\']?\s*(?:->|→|=>)\s*["“\']?(.+?)["”\']?\s*$', line)
+    for line in text.splitlines():
+        m = re.match(r'^\s*["“\']?(.+?)["”\']?\s*(?:->|→|=>)\s*["“\']?(.*?)["”\']?\s*$', line)
         if m:
             pairs.append((m.group(1), m.group(2)))
     if csv_file is not None:
-        rows = csv.reader(io.StringIO(csv_file.getvalue().decode("utf-8-sig")))
-        for i, row in enumerate(rows):
+        for i, row in enumerate(csv.reader(io.StringIO(csv_file.getvalue().decode("utf-8-sig")))):
             if len(row) >= 2 and row[0].strip():
-                if i == 0 and row[0].strip().lower() in {"old", "from", "find", "name"}:
+                if i == 0 and row[0].strip().lower() in {"old", "from", "find"}:
                     continue
                 pairs.append((row[0].strip(), row[1].strip()))
-    if not pairs and instr.strip():
-        raw = llm(
-            "Convert this instruction into a JSON list of exact text replacements: "
-            '[{"old": "...", "new": "..."}]. Include ONLY what the user asked. '
-            "Return [] if unclear.\n\nInstruction: " + instr,
-            json_mode=True)
-        pairs = [(d["old"], d["new"]) for d in json.loads(raw) if d.get("old")]
-    seen, clean = set(), []
-    for o, n in pairs:
-        if o not in seen:
-            seen.add(o)
-            clean.append((o, n))
-    return clean
+    return pairs
+
+
+def pdf_text(data):
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    text = "\n".join(f"=== Page {p.number + 1} ===\n{p.get_text()}" for p in doc)
+    doc.close()
+    return text[:150000]
+
+
+def previews(data, pages, limit=2):
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    out = [(f"Page {n + 1} after the edit", doc[n].get_pixmap(dpi=80).tobytes("png"))
+           for n in sorted(set(pages))[:limit]]
+    doc.close()
+    return out
+
+
+# ---------------------------------------------------------------- PDF assistant (chat + edits)
+EDITOR_SYSTEM = """You are NOVA, an assistant for one PDF document. You receive the PDF text, the recent conversation and the user's latest message. Reply with JSON only:
+{"type": "answer" | "edit" | "clarify", "reply": "<text for the user>", "edits": [{"find": "<exact text>", "replace": "<new text>"}]}
+
+Rules:
+- Question about the PDF: type "answer". Use ONLY the PDF text. If it is not there, say so. edits is [].
+- Request to change, correct, rename, update or remove something: type "edit". Put every needed replacement in edits. "find" must be copied character for character from the PDF text. Use "replace": "" to delete text. Change only what the user asked and nothing else. If the user wants a name changed everywhere, one edit is enough because it applies to all places. In reply, say briefly what you are changing.
+- If the request is unclear, or needs something other than text changes (moving images, restyling, reordering pages): type "clarify" and explain or ask one short question.
+- Never invent content the user did not provide. Reply in the language of the user."""
+
+
+def plan_request(text, messages, user_msg):
+    history = "\n".join(f"{m['role']}: {m['text'][:500]}" for m in messages[-6:])
+    raw = llm(f"PDF TEXT:\n{text}\n\nCONVERSATION:\n{history}\n\nUSER MESSAGE:\n{user_msg}",
+              system=EDITOR_SYSTEM, json_mode=True, max_tokens=8000)
+    found = re.search(r"\{.*\}", raw, re.S)
+    try:
+        data = json.loads(found.group(0) if found else raw)
+    except ValueError:
+        return {"type": "answer", "reply": raw, "edits": []}
+    edits = [(str(e.get("find", "")), str(e.get("replace", ""))) for e in data.get("edits") or []
+             if isinstance(e, dict) and e.get("find")]
+    return {"type": data.get("type", "answer"), "reply": str(data.get("reply", "")), "edits": edits}
+
+
+def edit_report(pairs, result):
+    if len(pairs) <= 15:
+        lines = []
+        for old, new in pairs:
+            n = result.counts.get(old, 0)
+            what = f"**{old}** → **{new}**" if new else f"deleted **{old}**"
+            if n:
+                extra = (f", {result.skipped[old]} skipped because the PDF's font cannot draw the new text"
+                         if old in result.skipped else "")
+                lines.append(f"✅ {what} ({n} place{'s' if n != 1 else ''}{extra})")
+            elif old in result.skipped:
+                lines.append(f"⚠️ **{old}** skipped: the PDF's font cannot draw the new text")
+            else:
+                lines.append(f"❌ **{old}** was not found")
+    else:
+        done = sum(1 for o, _ in pairs if result.counts.get(o, 0))
+        lines = [f"✅ {done} of {len(pairs)} items changed ({sum(result.counts.values())} places in total)"]
+        missing = [o for o, _ in pairs if not result.counts.get(o, 0)]
+        if missing:
+            lines.append("❌ Not found: " + ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else ""))
+    if result.substituted:
+        lines.append("ℹ️ A font in this PDF is only partly embedded, so the closest matching font was used "
+                     "for the changed words.")
+    return "\n\n".join(lines)
+
+
+def run_edit(ed, pairs, lead=""):
+    out, result = edit_pdf(ed["versions"][-1], pairs)
+    msg = {"role": "assistant", "text": (lead + "\n\n" if lead else "") + edit_report(pairs, result)}
+    if sum(result.counts.values()) and out is not ed["versions"][-1]:
+        ed["versions"].append(out)
+        if len(ed["versions"]) > 11:
+            del ed["versions"][1]
+        msg["previews"] = previews(out, result.pages)
+        log("✏️", "PDF edited", f"{sum(result.counts.values())} replacements", "edit")
+    return msg
+
+
+def handle_turn(ed, user_msg):
+    text = pdf_text(ed["versions"][-1])
+    if not text.strip():
+        return {"role": "assistant", "text": "This PDF has no selectable text (it looks like a scan), "
+                                              "so I cannot read or edit it."}
+    try:
+        plan = plan_request(text, ed["messages"], user_msg)
+        if plan["type"] == "edit" and plan["edits"]:
+            return run_edit(ed, plan["edits"], plan["reply"])
+        return {"role": "assistant", "text": plan["reply"] or "I could not work out what to do. Please rephrase."}
+    except Exception as e:
+        return {"role": "assistant", "text": f"Error: {e}"}
 
 
 # ---------------------------------------------------------------- YouTube
@@ -527,34 +758,61 @@ elif page == "Audio Overview":
                 st.error(str(e))
 
 elif page == "PDF Editor":
-    title("Exact PDF Editor", "Changes only what you ask. Same layout, same fonts.")
+    title("PDF Editor", "Ask about your PDF, or tell me what to change. Everything else stays exactly as it is.")
     uploader("edit_up")
     if not st.session_state.pdfs:
-        st.info("Upload a PDF first.")
+        st.info("Upload a PDF to begin.")
     else:
         name = st.selectbox("PDF", list(st.session_state.pdfs))
-        instr = st.text_area("What should change? One per line like  Ali -> Ahmed  or plain English",
-                             height=130, placeholder="Ali -> Ahmed\nKhan -> Shah")
-        csv_file = st.file_uploader("Or upload a CSV with two columns: old, new (for hundreds of changes)",
-                                    type=["csv"], key="csv_up")
-        case = st.checkbox("Match upper/lower case exactly", value=True)
-        if st.button("Apply changes", type="primary"):
-            try:
-                pairs = parse_pairs(instr, csv_file)
+        ed = st.session_state.editors.setdefault(
+            name, {"versions": [st.session_state.pdfs[name]], "messages": []})
+        c1, c2, c3 = st.columns([2, 1, 1])
+        with c1:
+            if len(ed["versions"]) > 1:
+                st.download_button("Download edited PDF", ed["versions"][-1], f"edited_{name}",
+                                   "application/pdf", type="primary")
+            else:
+                st.caption("No changes yet. This is your original PDF.")
+        with c2:
+            if len(ed["versions"]) > 1 and st.button("Undo last edit", key="undo"):
+                ed["versions"].pop()
+                ed["messages"].append({"role": "assistant", "text": "Undid the last edit."})
+                st.rerun()
+        with c3:
+            if len(ed["versions"]) > 1 and st.button("Back to original", key="reset"):
+                del ed["versions"][1:]
+                ed["messages"].append({"role": "assistant", "text": "Restored your original PDF."})
+                st.rerun()
+
+        with st.chat_message("assistant"):
+            st.markdown("Ask me anything about this PDF, or tell me what to change. For example: "
+                        "*Who is the author?*  or  *Change the name Ali to Ahmed everywhere.*")
+        for m in ed["messages"]:
+            with st.chat_message(m["role"]):
+                st.markdown(m["text"])
+                for caption, img in m.get("previews", []):
+                    st.image(img, caption=caption)
+
+        with st.expander("Many changes at once (list or CSV)"):
+            lst = st.text_area("One change per line, like  old -> new", height=110, key="bulk_text")
+            csv_file = st.file_uploader("Or a CSV with two columns: old, new", type=["csv"], key="bulk_csv")
+            if st.button("Apply list", key="bulk_go"):
+                pairs = parse_list(lst, csv_file)
                 if not pairs:
                     st.warning("No changes found. Write them like:  old -> new")
                 else:
                     with st.spinner("Editing..."):
-                        out, counts = edit_pdf(st.session_state.pdfs[name], pairs, case)
-                    st.session_state.edited = (name, out, counts)
-                    log("✏️", name, f"{sum(counts.values())} replacements", "edit")
-            except Exception as e:
-                st.error(str(e))
-        if st.session_state.edited:
-            n, out, counts = st.session_state.edited
-            st.success(f"Done: {sum(counts.values())} replacement(s) in {n}.")
-            missed = [k for k, v in counts.items() if v == 0]
-            if missed:
-                st.warning("Not found: " + ", ".join(missed[:20]))
-            st.download_button("Download edited PDF", out, f"edited_{n}", "application/pdf",
-                               type="primary")
+                        ed["messages"].append({"role": "user", "text": f"Apply a list of {len(pairs)} change(s)."})
+                        ed["messages"].append(run_edit(ed, pairs))
+                    st.rerun()
+
+        q = st.chat_input("Ask about the PDF or describe a change...")
+        if q:
+            with st.chat_message("user"):
+                st.markdown(q)
+            with st.chat_message("assistant"):
+                with st.spinner("Working on it..."):
+                    reply = handle_turn(ed, q)
+            ed["messages"].append({"role": "user", "text": q})
+            ed["messages"].append(reply)
+            st.rerun()
