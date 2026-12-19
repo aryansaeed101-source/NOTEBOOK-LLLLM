@@ -29,7 +29,9 @@ textarea, input, [data-baseweb="select"]>div {
     background:#181230 !important; color:#f1eeff !important;
     border:1px solid rgba(255,255,255,.12) !important; border-radius:10px !important;}
 [data-testid="stFileUploader"] section {background:#181230; border:1px dashed #5b3fd6; border-radius:12px;}
-[data-testid="stChatInput"] {background:#181230; border-radius:20px;}
+[data-testid="stBottom"], [data-testid="stBottom"] > div {background:#0f0a1f !important;}
+[data-testid="stChatInput"] {background:#181230; border:1px solid #5b3fd6; border-radius:20px;}
+[data-testid="stChatInput"] textarea {border:none !important;}
 [data-testid="stChatMessage"] {background:#181230; border-radius:14px;}
 .hero {background:#4a2db5; border-radius:16px; padding:18px 22px; display:flex; align-items:center; gap:18px;}
 .hero h3 {margin:0 0 4px 0; font-size:20px;}
@@ -103,18 +105,25 @@ def llm(prompt, system=None, json_mode=False):
     key = secret("GEMINI_API_KEY") or st.session_state.get("api_key", "")
     if not key:
         raise RuntimeError("Add your GEMINI_API_KEY in Settings (sidebar) or in Streamlit secrets.")
-    model = secret("GEMINI_MODEL", "gemini-2.5-flash")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.2}}
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
     if json_mode:
         body["generationConfig"]["responseMimeType"] = "application/json"
-    r = requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=120)
-    if r.status_code != 200:
-        raise RuntimeError(f"Gemini error {r.status_code}: {r.text[:200]}")
-    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    custom = secret("GEMINI_MODEL")
+    models = ([custom] if custom else []) + ["gemini-3.5-flash-lite", "gemini-3.5-flash",
+                                             "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    last = ""
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        r = requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=120)
+        if r.status_code == 200:
+            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        last = f"Gemini error {r.status_code}: {r.text[:200]}"
+        if r.status_code not in (404, 400):
+            break
+    raise RuntimeError(last)
 
 
 def sources_text(limit=60000):
