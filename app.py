@@ -112,6 +112,8 @@ def llm(prompt, system=None, json_mode=False, video_url=None):
         body["systemInstruction"] = {"parts": [{"text": system}]}
     if json_mode:
         body["generationConfig"]["responseMimeType"] = "application/json"
+    if video_url:
+        body["generationConfig"]["mediaResolution"] = "MEDIA_RESOLUTION_LOW"
     custom = secret("GEMINI_MODEL")
     models = ([custom] if custom else []) + ["gemini-3.5-flash-lite", "gemini-3.5-flash",
                                              "gemini-2.5-flash-lite", "gemini-2.5-flash"]
@@ -392,7 +394,8 @@ elif page == "YouTube Summary":
                 with st.spinner("Reading the video..."):
                     if not text:
                         try:
-                            text = get_transcript(vid)
+                            from concurrent.futures import ThreadPoolExecutor
+                            text = ThreadPoolExecutor(1).submit(get_transcript, vid).result(timeout=6)
                         except Exception:
                             text = ""
                     if text:
