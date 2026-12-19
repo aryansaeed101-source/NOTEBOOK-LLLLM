@@ -101,11 +101,12 @@ GROUNDED = (
 )
 
 
-def llm(prompt, system=None, json_mode=False):
+def llm(prompt, system=None, json_mode=False, video_url=None):
     key = secret("GEMINI_API_KEY") or st.session_state.get("api_key", "")
     if not key:
         raise RuntimeError("Add your GEMINI_API_KEY in Settings (sidebar) or in Streamlit secrets.")
-    body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+    parts = ([{"file_data": {"file_uri": video_url}}] if video_url else []) + [{"text": prompt}]
+    body = {"contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": 0.2}}
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
@@ -383,27 +384,31 @@ elif page == "YouTube Summary":
     manual = st.text_area("If the transcript cannot be fetched, paste it here (optional)", height=100)
     if st.button("Summarize", type="primary"):
         text = manual.strip()
-        if not text:
-            vid = video_id(url)
-            if not vid:
-                st.error("That does not look like a YouTube link.")
-            else:
-                try:
-                    with st.spinner("Reading the transcript..."):
-                        text = get_transcript(vid)
-                except Exception:
-                    st.error("Could not fetch the transcript (captions may be off or YouTube blocked the request). "
-                             "Paste the transcript in the box above and try again.")
-        if text:
+        vid = video_id(url)
+        if not text and not vid:
+            st.error("That does not look like a YouTube link.")
+        else:
             try:
-                with st.spinner("Summarizing..."):
-                    st.session_state.yt_summary = llm(
-                        f"SOURCE TRANSCRIPT:\n{text[:60000]}\n\nGive a short summary and 5 key points. "
-                        "Use only the transcript.", system=GROUNDED)
-                st.session_state.sources[f"YouTube {video_id(url) or 'notes'}"] = text
+                with st.spinner("Reading the video..."):
+                    if not text:
+                        try:
+                            text = get_transcript(vid)
+                        except Exception:
+                            text = ""
+                    if text:
+                        summary = llm(f"SOURCE TRANSCRIPT:\n{text[:60000]}\n\nGive a short summary and 5 key points. "
+                                      "Use only the transcript.", system=GROUNDED)
+                        saved = text
+                    else:
+                        summary = llm("Give a short summary and 5 key points of this video. "
+                                      "Use only what is said or shown in the video.",
+                                      system=GROUNDED, video_url=f"https://www.youtube.com/watch?v={vid}")
+                        saved = summary
+                st.session_state.yt_summary = summary
+                st.session_state.sources[f"YouTube {vid or 'notes'}"] = saved
                 log("▶️", "YouTube summary", url[:40] or "pasted transcript", "youtube")
             except Exception as e:
-                st.error(str(e))
+                st.error(f"Could not summarize this video: {e}. Make sure it is public, or paste the transcript above.")
     if st.session_state.yt_summary:
         st.markdown("---")
         st.markdown(st.session_state.yt_summary)
