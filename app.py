@@ -1,5 +1,6 @@
 import io
 import os
+import time
 import re
 import csv
 import json
@@ -136,29 +137,44 @@ def _key():
     return key
 
 
+RETRYABLE = {429, 500, 503, 504}
+
+
 def llm(prompt, system=None, json_mode=False, video_url=None, max_tokens=None):
-    key, last = _key(), ""
-    for model in _models():
-        for fast in (True, False):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            r = requests.post(url, headers={"x-goog-api-key": key},
-                              json=_body(prompt, system, json_mode, video_url, fast, max_tokens), timeout=300)
-            if r.status_code == 200:
+    """Calls Gemini. If Google is busy, tries the next model and waits briefly before retrying."""
+    key, last, busy = _key(), "", False
+    for attempt in range(3):
+        busy = False
+        for model in _models():
+            for fast in (True, False):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 try:
-                    parts = r.json()["candidates"][0]["content"]["parts"]
-                    out = "".join(p.get("text", "") for p in parts)
-                except (KeyError, IndexError):
-                    out = ""
-                if video_url and len(out.strip()) < 80 and fast:
+                    r = requests.post(url, headers={"x-goog-api-key": key}, timeout=300,
+                                      json=_body(prompt, system, json_mode, video_url, fast, max_tokens))
+                except requests.RequestException as e:
+                    last, busy = f"Network error: {e}", True
+                    break
+                if r.status_code == 200:
+                    try:
+                        parts = r.json()["candidates"][0]["content"]["parts"]
+                        out = "".join(p.get("text", "") for p in parts)
+                    except (KeyError, IndexError):
+                        out = ""
+                    if out.strip() and not (video_url and fast and len(out.strip()) < 80):
+                        return out
                     last = "Gemini returned an empty answer."
                     continue
-                if out.strip():
-                    return out
-                last = "Gemini returned an empty answer."
-                continue
-            last = f"Gemini error {r.status_code}: {r.text[:200]}"
-            if r.status_code not in (400, 404):
-                raise RuntimeError(last)
+                last = f"Gemini error {r.status_code}: {r.text[:200]}"
+                if r.status_code in RETRYABLE:
+                    busy = True
+                    break
+                if r.status_code not in (400, 404):
+                    raise RuntimeError(last)
+        if not busy:
+            break
+        time.sleep(2 * (attempt + 1))
+    if busy:
+        raise RuntimeError("Google's AI is busy right now. Please try again in a minute.")
     raise RuntimeError(last)
 
 
