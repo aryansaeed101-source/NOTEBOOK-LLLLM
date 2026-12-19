@@ -101,31 +101,86 @@ GROUNDED = (
 )
 
 
-def llm(prompt, system=None, json_mode=False, video_url=None):
+def _models():
+    custom = secret("GEMINI_MODEL")
+    return ([custom] if custom else []) + ["gemini-3.5-flash-lite", "gemini-3.5-flash",
+                                           "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+
+
+def _body(prompt, system, json_mode, video_url, fast):
+    part = {"fileData": {"fileUri": video_url}}
+    if fast:
+        part["videoMetadata"] = {"fps": 0.2}
+    parts = ([part] if video_url else []) + [{"text": prompt}]
+    cfg = {"temperature": 0.2}
+    if json_mode:
+        cfg["responseMimeType"] = "application/json"
+    if video_url:
+        cfg["mediaResolution"] = "MEDIA_RESOLUTION_LOW"
+    if fast:
+        cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
+    body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": cfg}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    return body
+
+
+def _key():
     key = secret("GEMINI_API_KEY") or st.session_state.get("api_key", "")
     if not key:
         raise RuntimeError("Add your GEMINI_API_KEY in Settings (sidebar) or in Streamlit secrets.")
-    parts = ([{"file_data": {"file_uri": video_url}}] if video_url else []) + [{"text": prompt}]
-    body = {"contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.2}}
-    if system:
-        body["systemInstruction"] = {"parts": [{"text": system}]}
-    if json_mode:
-        body["generationConfig"]["responseMimeType"] = "application/json"
-    if video_url:
-        body["generationConfig"]["mediaResolution"] = "MEDIA_RESOLUTION_LOW"
-    custom = secret("GEMINI_MODEL")
-    models = ([custom] if custom else []) + ["gemini-3.5-flash-lite", "gemini-3.5-flash",
-                                             "gemini-2.5-flash-lite", "gemini-2.5-flash"]
-    last = ""
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        r = requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=120)
-        if r.status_code == 200:
-            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        last = f"Gemini error {r.status_code}: {r.text[:200]}"
-        if r.status_code not in (404, 400):
-            break
+    return key
+
+
+def llm(prompt, system=None, json_mode=False, video_url=None):
+    key, last = _key(), ""
+    for model in _models():
+        for fast in (True, False):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            r = requests.post(url, headers={"x-goog-api-key": key},
+                              json=_body(prompt, system, json_mode, video_url, fast), timeout=120)
+            if r.status_code == 200:
+                try:
+                    parts = r.json()["candidates"][0]["content"]["parts"]
+                    out = "".join(p.get("text", "") for p in parts)
+                except (KeyError, IndexError):
+                    out = ""
+                if video_url and len(out.strip()) < 80 and fast:
+                    last = "Gemini returned an empty answer."
+                    continue
+                if out.strip():
+                    return out
+                last = "Gemini returned an empty answer."
+                continue
+            last = f"Gemini error {r.status_code}: {r.text[:200]}"
+            if r.status_code not in (400, 404):
+                raise RuntimeError(last)
+    raise RuntimeError(last)
+
+
+def llm_stream(prompt, system=None, video_url=None):
+    """Yields text as it is generated, so the answer appears right away."""
+    key, last = _key(), ""
+    for model in _models():
+        for fast in (True, False):
+            url = (f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
+                   ":streamGenerateContent?alt=sse")
+            r = requests.post(url, headers={"x-goog-api-key": key}, stream=True, timeout=120,
+                              json=_body(prompt, system, False, video_url, fast))
+            if r.status_code != 200:
+                last = f"Gemini error {r.status_code}: {r.text[:200]}"
+                if r.status_code not in (400, 404):
+                    raise RuntimeError(last)
+                continue
+            for line in r.iter_lines(decode_unicode=True):
+                if line and line.startswith("data:"):
+                    try:
+                        chunk = json.loads(line[5:])
+                        for p in chunk["candidates"][0]["content"].get("parts", []):
+                            yield p.get("text", "")
+                    except (KeyError, IndexError, ValueError):
+                        continue
+            return
     raise RuntimeError(last)
 
 
@@ -384,6 +439,7 @@ elif page == "YouTube Summary":
     title("YouTube Summary", "Paste a link and get the key points.")
     url = st.text_input("YouTube link", placeholder="https://www.youtube.com/watch?v=...")
     manual = st.text_area("If the transcript cannot be fetched, paste it here (optional)", height=100)
+    streamed = False
     if st.button("Summarize", type="primary"):
         text = manual.strip()
         vid = video_id(url)
@@ -391,28 +447,29 @@ elif page == "YouTube Summary":
             st.error("That does not look like a YouTube link.")
         else:
             try:
-                with st.spinner("Reading the video..."):
-                    if not text:
-                        try:
-                            from concurrent.futures import ThreadPoolExecutor
-                            text = ThreadPoolExecutor(1).submit(get_transcript, vid).result(timeout=6)
-                        except Exception:
-                            text = ""
+                if not text:
+                    try:
+                        from concurrent.futures import ThreadPoolExecutor
+                        text = ThreadPoolExecutor(1).submit(get_transcript, vid).result(timeout=4)
+                    except Exception:
+                        text = ""
+                with st.spinner("Summarizing..."):
                     if text:
                         summary = llm(f"SOURCE TRANSCRIPT:\n{text[:60000]}\n\nGive a short summary and 5 key points. "
                                       "Use only the transcript.", system=GROUNDED)
-                        saved = text
                     else:
                         summary = llm("Give a short summary and 5 key points of this video. "
-                                      "Use only what is said or shown in the video.",
-                                      system=GROUNDED, video_url=f"https://www.youtube.com/watch?v={vid}")
-                        saved = summary
+                                      "Use only what is said or shown in the video.", system=GROUNDED,
+                                      video_url=f"https://www.youtube.com/watch?v={vid}")
+                st.markdown("---")
+                st.markdown(summary)
+                streamed = True
                 st.session_state.yt_summary = summary
-                st.session_state.sources[f"YouTube {vid or 'notes'}"] = saved
+                st.session_state.sources[f"YouTube {vid or 'notes'}"] = text or summary
                 log("▶️", "YouTube summary", url[:40] or "pasted transcript", "youtube")
             except Exception as e:
                 st.error(f"Could not summarize this video: {e}. Make sure it is public, or paste the transcript above.")
-    if st.session_state.yt_summary:
+    if st.session_state.yt_summary and not streamed:
         st.markdown("---")
         st.markdown(st.session_state.yt_summary)
 
